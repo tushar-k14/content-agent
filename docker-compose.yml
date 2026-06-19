@@ -1,0 +1,15 @@
+services:
+  content-pipeline:
+    build: .
+    container_name: content-pipeline
+    ports:
+      - "8501:8501"
+    env_file:
+      - .env
+    environment:
+      # Allow overriding models/base URLs without editing .env.
+      DEEPSEEK_MODEL: ${DEEPSEEK_MODEL:-deepseek-chat}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.0-flash}
+      KIMI_MODEL: ${KIMI_MODEL:-moonshot-v1-8k}
+      KIMI_BASE_URL: ${KIMI_BASE_URL:-https://api.moonshot.cn/v1}
+    restart: unless-stopped
