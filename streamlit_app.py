@@ -19,6 +19,10 @@ st.set_page_config(page_title="Content Pipeline", page_icon="✍️", layout="wi
 
 TAB_KEYS = ["linkedin", "twitter", "blog", "youtube"]
 
+# Initialize session-state keys unconditionally so every re-run is safe.
+if "log" not in st.session_state:
+    st.session_state.log: list[str] = []
+
 
 # ----------------------------- helpers --------------------------------------
 
@@ -31,17 +35,21 @@ def _count_label(key: str, text: str) -> str:
     return f"{chars} chars · {words} words"
 
 
-def _make_logger():
-    """A logger that appends to a session-state list and re-renders live."""
-    if "log" not in st.session_state:
-        st.session_state.log = []
+def _make_logger() -> tuple[list[str], callable]:
+    """Return (buffer, log_fn).
 
-    def log(msg: str):
-        st.session_state.log.append(msg)
-        if "log_box" in st.session_state and st.session_state.log_box is not None:
-            st.session_state.log_box.code("\n".join(st.session_state.log[-200:]))
+    log_fn only appends to a plain Python list — never touches st.session_state.
+    This makes it safe to call from ThreadPoolExecutor worker threads, which crash
+    if they access Streamlit's session state proxy.
+    After the pipeline finishes (back on the main thread) copy the buffer into
+    st.session_state and render.
+    """
+    buf: list[str] = []
 
-    return log
+    def log(msg: str) -> None:
+        buf.append(msg)  # list.append is thread-safe in CPython (GIL)
+
+    return buf, log
 
 
 def _configured_providers() -> list[str]:
@@ -104,19 +112,26 @@ if submitted:
     if not topic.strip():
         st.error("Please enter a topic.")
     else:
-        st.session_state.log = []
-        log = _make_logger()
-        st.subheader("Progress log")
-        st.session_state.log_box = st.empty()
+        buf, log = _make_logger()
+        log_placeholder = st.empty()
         with st.spinner("Agents working..."):
+            exc_caught = None
             try:
                 pipeline = Pipeline(on_event=log)
                 results = pipeline.run(topic.strip(), _compose_context())
                 st.session_state.results = results
                 st.session_state.brief = results["_brief"].content
-                st.success("Done! See tabs below.")
             except Exception as exc:  # noqa: BLE001
-                st.error(f"Pipeline failed: {exc}")
+                exc_caught = exc
+        # Back on main thread — safe to write to session state and render.
+        st.session_state.log = buf
+        if buf:
+            st.subheader("Progress log")
+            st.code("\n".join(buf))
+        if exc_caught:
+            st.error(f"Pipeline failed: {exc_caught}")
+        else:
+            st.success("Done! See tabs below.")
 
 
 # ----------------------------- results tabs ---------------------------------
@@ -151,19 +166,23 @@ if "results" in st.session_state:
             c1, c2, _ = st.columns([1, 1, 3])
             with c1:
                 if st.button("🔄 Regenerate this one", key=f"regen_{key}"):
-                    log = _make_logger()
-                    st.session_state.log = []
-                    st.session_state.log_box = st.empty()
+                    buf, log = _make_logger()
                     with st.spinner(f"Regenerating {CONTENT_AGENTS[key][0]}..."):
+                        exc_caught = None
                         try:
                             pipeline = Pipeline(on_event=log)
                             new_piece = pipeline.generate_one(
                                 key, st.session_state.brief, with_qa=True
                             )
                             results[key] = new_piece
-                            st.rerun()
                         except Exception as exc:  # noqa: BLE001
-                            st.error(f"Regeneration failed: {exc}")
+                            exc_caught = exc
+                    # Back on main thread — safe to touch session state.
+                    st.session_state.log = buf
+                    if exc_caught:
+                        st.error(f"Regeneration failed: {exc_caught}")
+                    else:
+                        st.rerun()
             with c2:
                 st.caption("Copy:")
                 st.code(edited, language=None)
